@@ -143,6 +143,7 @@ details.more .line:last-child{border-bottom:none;}
 .perf-row-val{font-family:var(--mono);font-weight:600;}
 .empty-tracker{text-align:center;padding:60px 20px;color:var(--dim);font-size:13px;line-height:1.8;}
 .btn-clear{font-family:var(--mono);font-size:10px;padding:5px 12px;border-radius:5px;border:1px solid rgba(255,82,82,0.3);background:rgba(255,82,82,0.06);color:var(--red);cursor:pointer;letter-spacing:0.06em;}
+.btn-copy{font-family:var(--mono);font-size:10px;padding:5px 12px;border-radius:5px;border:1px solid rgba(0,217,139,0.35);background:rgba(0,217,139,0.07);color:var(--green);cursor:pointer;letter-spacing:0.06em;}
 .btn-clear:hover{background:rgba(255,82,82,0.15);}
 .pending-dot{width:7px;height:7px;border-radius:50%;background:var(--amber);display:inline-block;margin-right:5px;}
 </style>
@@ -229,8 +230,9 @@ details.more .line:last-child{border-bottom:none;}
     <div class="perf-grid" id="perfGrid"></div>
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
       <div class="tracker-section-label">All Tracked Bets</div>
-      <button class="btn-clear" onclick="clearAllBets()">Clear All</button>
+      <div style="display:flex;gap:8px;"><button class="btn-copy" id="copyBtn" onclick="copyTracker()">Copy Data</button><button class="btn-clear" onclick="clearAllBets()">Clear All</button></div>
     </div>
+    <div id="copyBox" style="display:none;margin-bottom:10px;"><div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">Select all of the text below, copy it, and paste it into the chat.</div><textarea id="copyArea" readonly style="width:100%;height:160px;font-family:var(--mono);font-size:11px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px;"></textarea></div>
     <div id="trackerTable"></div>
   </div>
 </div>
@@ -1518,6 +1520,13 @@ function updateTrackerBadge(){
 }
 function setResult(id,result){ saveBets(loadBets().map(function(b){ if(String(b.id)===String(id)) b.result=(b.result===result?'P':result); return b; })); renderTracker(); updateTrackerBadge(); }
 function deleteBet(id){ saveBets(loadBets().filter(function(b){ return String(b.id)!==String(id); })); renderTracker(); updateTrackerBadge(); }
+function copyTracker(){
+  var txt=JSON.stringify(loadBets()), btn=$('copyBtn');
+  function fallback(){ var box=$('copyBox'), ta=$('copyArea'); box.style.display='block'; ta.value=txt; ta.focus(); ta.select(); try{ ta.setSelectionRange(0,txt.length); }catch(e){} btn.textContent='Select + copy below'; }
+  function done(){ btn.textContent='Copied '+loadBets().length+' bets'; setTimeout(function(){ btn.textContent='Copy Data'; },2500); }
+  try{ if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(done,fallback); return; } }catch(e){}
+  fallback();
+}
 function clearAllBets(){ if(confirm('Clear all tracked bets?')){ lsSet('hbs_bets',[]); renderTracker(); updateTrackerBadge(); } }
 
 function unitsFor(b){ if(b.result==='W') return payoutPerUnit(b.odds); if(b.result==='L') return -1; return 0; }
