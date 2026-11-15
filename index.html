@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Hoops Bet Scout v2.0</title>
+<title>Hoops Bet Scout v2.1</title>
 <style>
 /* system fonts - no external dependency */
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
@@ -155,7 +155,7 @@ details.more .line:last-child{border-bottom:none;}
     <div class="logo">&#127936;</div>
     <div>
       <span class="app-name">Hoops Bet Scout</span>
-      <span class="app-sub">// v2.0 &middot; NBA player points props &middot; Gemini + ESPN &middot; Free</span>
+      <span class="app-sub">// v2.1 &middot; NBA player points props &middot; Gemini + ESPN &middot; Free</span>
     </div>
   </div>
 </div>
@@ -250,8 +250,13 @@ var CFG = {
   PLAYERS_PER_TEAM: 4,
   DEPTH_PER_TEAM: 2,       // extra players ranked next on each team, analyzed only when a posted line already exists (no extra Gemini calls)
   CAND_PER_TEAM: 8,        // profiled per team so injuries can swap players without new ESPN pulls
-  MIN_EDGE: 3,             // pp over break-even AFTER blending the model with the market (about 5pp on the old raw scale)
-  STAR4_EDGE: 4.5, STAR5_EDGE: 6.5,
+  MIN_EDGE: 6.5,           // pp over break-even AFTER blending (147-bet review: picks under 6.5pp went 17-26, 6.5pp and up went 63-41)
+  LEAN_EDGE: 4.5,          // picks between LEAN_EDGE and MIN_EDGE are shown as Leans, tracked separately
+  TRACK_LEANS: false,      // true = import leans to the tracker automatically (flagged LEAN, kept out of the main record)
+  STAR4_EDGE: 6.5, STAR5_EDGE: 6.5,
+  BIG_EDGE: 12,            // edges this large were 10-10: capped at 4 stars and flagged for a news check
+  SHRINK_START: 3, SHRINK_SPAN: 4, SHRINK_MAX: 0.4,   // projection is pulled toward the line when it differs by more than SHRINK_START pts (up to 40% at +4 more)
+  CORR_EXTRA_EDGE: 1.5,    // 3rd+ pick on the same team and side in a game needs this much extra edge (otherwise shown as a Lean)
   MODEL_WEIGHT: 0.65,      // share of the model in the blended win probability (rest = de-vigged market)
   ACTION_EDGE: 5,          // raw-model edge used for action lines (no market to blend with)
   ALT_LINES: true, ALT_RANGE: 3, ALT_EXTRA_EDGE: 1, ALT_EV_MARGIN: 0.03,   // alternate-line shopping from ESPN's ladder
@@ -269,7 +274,6 @@ var CFG = {
   EARLY_GP: 3,             // fewer current-season games than this -> 3 star cap
   CACHE_HOURS: 4,
   SO_URL: 'https://scoresandodds.com/nba/props',
-  COVERS_URL: 'https://www.covers.com/sport/basketball/nba/player-props',  // second free props page, read in the same call  // free public props page, read by Gemini (primary line source)
   SECOND_PASS_PER_CALL: 12,  // players per targeted second-pass search call
   ACTION_SHOW: 12,           // action-line cards shown before the rest collapse
   ESPN_PROP_PROVIDER: '100', // DraftKings on ESPN's prop feed
@@ -715,6 +719,12 @@ function evaluatePlayer(c,side,game){
   var hasNews=(news!=='none')||cls==='questionable'||cls==='doubtful';
   if(gap>hard||(gap>soft&&hasNews)){ res.held=true; res.gap=gap; return res; }
   if(gap>soft){ caps.push({max:3,why:'large model/line gap',side:'both'}); flags.push('Large model/line gap ('+fmt1(gap)+' pts)'); }
+  var shrinkF=1-CFG.SHRINK_MAX*clamp((gap-CFG.SHRINK_START)/CFG.SHRINK_SPAN,0,1);
+  if(shrinkF<1){                                    // when the model disagrees sharply with the market, trust the market more
+    var delta=(shrinkF-1)*(st.mean-line);
+    sim=sim.map(function(x){ return Math.max(0,Math.round(x+delta)); }); res.sim=sim; res.shrunk=Math.abs(delta);
+    flags.push('Projection pulled '+fmt1(Math.abs(delta))+' pts toward the line');
+  }
   if(li.est){ caps.push({max:3,why:'line estimated from ladder',side:'both'}); flags.push('Line estimated from ladder'); }
   var known=(li.overOdds!==null&&li.overOdds!==undefined&&li.underOdds!==null&&li.underOdds!==undefined&&!li.est);
   var best=pickBest(sim,oL,uL,oo,uo,known);
@@ -738,6 +748,8 @@ function evaluatePlayer(c,side,game){
   res.best=best; res.line=best.line; res.book=best.side==='OVER'?(li.overBook||li.book||''):(li.underBook||li.book||'');
   var base=best.edge<res.need?0:best.edge>=CFG.STAR5_EDGE?5:best.edge>=CFG.STAR4_EDGE?4:3;
   if(base===5&&Math.abs(st.mean-best.line)>3.5) base=4;              // 5 stars only when model and market roughly agree on the mean
+  if(best.edge>=CFG.BIG_EDGE){ if(base>4) base=4; flags.push('Unusually large edge - check late news'); }
+  res.lean=best.edge>=CFG.LEAN_EDGE&&best.edge<res.need;
   var sideKey=best.side.toLowerCase(), stars=base, capWhy=null;
   caps.forEach(function(cp){ if(cp.side==='both'||cp.side===sideKey){ if(cp.max<stars){ stars=cp.max; capWhy=cp.why; } } });
   res.stars=stars; res.capWhy=capWhy; res.baseStars=base;
@@ -747,6 +759,7 @@ function evaluatePlayer(c,side,game){
 function buildReason(r){
   var b=r.best, parts=[];
   parts.push('Model '+fmt1(r.mean)+' pts (median '+r.median+', 10-90%: '+r.p10+'-'+r.p90+') on '+fmt1(r.projMin)+' min vs line '+r.line+'; P('+b.side.toLowerCase()+') model '+pct0(b.modelWin)+', market '+pct0(b.mktWin)+', blended '+pct0(b.win)+' vs '+pct0(impliedProb(b.odds))+' break-even.');
+  if(r.shrunk) parts.push('(Model projection of '+fmt1(r.mean)+' was pulled '+fmt1(r.shrunk)+' pts toward the line because they disagree sharply.)');
   var bits=[];
   if(r.usagePts>0.4) bits.push('usage +'+fmt1(r.usagePts)+' with teammate(s) out');
   if(r.tilt!==null&&Math.abs(r.tilt)>=0.2) bits.push('matchup '+signed(r.tilt)+' pts');
@@ -760,7 +773,7 @@ function buildReason(r){
    COMPUTE + RENDER
    ===================================================================== */
 function computeAll(){
-  var all=[], held=[], noLine=[], excluded=[], flagged=[], analyzed=0, srcSO=0, srcGS=0, srcESPN=0;
+  var all=[], held=[], noLine=[], excluded=[], flagged=[], leans=[], analyzed=0, srcSO=0, srcGS=0, srcESPN=0;
   Object.keys(S.models).forEach(function(gid){
     var gm=S.models[gid];
     gm.sides.forEach(function(side){
@@ -769,17 +782,27 @@ function computeAll(){
         if(r.excluded){ excluded.push(r); return; }
         analyzed++; all.push(r);
         if(r.li&&r.li.src==='espn') srcESPN++; else if(r.li&&r.li.src==='so') srcSO++; else if(r.li&&r.li.line!==null&&r.li.line!==undefined) srcGS++;
-        if(r.noLine) noLine.push(r); else if(r.held) held.push(r); else if(r.best&&r.stars>=3&&r.best.edge>=r.need) flagged.push(r);
+        if(r.noLine) noLine.push(r); else if(r.held) held.push(r); else if(r.best&&r.stars>=3&&r.best.edge>=r.need) flagged.push(r); else if(r.lean) leans.push(r);
       });
     });
   });
+  var tg={};
+  flagged.forEach(function(r){ var k=r.game.id+'|'+r.side.team.id+'|'+r.best.side; (tg[k]=tg[k]||[]).push(r); });
+  Object.keys(tg).forEach(function(k){
+    tg[k].sort(function(a,b){ return b.best.edge-a.best.edge; }).forEach(function(r,i){
+      if(i>=2&&r.best.edge<r.need+CFG.CORR_EXTRA_EDGE){ r.demoted=true; r.leanWhy='3rd+ pick on the same team and side needs '+fmt1(r.need+CFG.CORR_EXTRA_EDGE)+'pp'; }
+    });
+  });
+  flagged.filter(function(r){ return r.demoted; }).forEach(function(r){ leans.push(r); });
+  flagged=flagged.filter(function(r){ return !r.demoted; });
+  leans.sort(function(a,b){ return b.best.edge-a.best.edge; });
   flagged.sort(function(a,b){ return (b.stars-a.stars)||(b.best.edge-a.best.edge); });
   var kept=flagged.slice(0,CFG.MAX_FLAGS), dropped=flagged.slice(CFG.MAX_FLAGS);
   // volume rule: at most half of the flags at 4 stars or higher
   var maxHigh=Math.max(1,Math.ceil(kept.length*CFG.MAX_HIGH_SHARE)), high=0;
   kept.forEach(function(r){ if(r.stars>=4){ high++; if(high>maxHigh){ r.stars=3; r.capWhy='volume rule'; } } });
   kept.sort(function(a,b){ return (b.stars-a.stars)||(b.best.edge-a.best.edge); });
-  return {all:all,flagged:kept,extra:dropped.length,held:held,noLine:noLine,excluded:excluded,analyzed:analyzed,srcSO:srcSO,srcGS:srcGS,srcESPN:srcESPN};
+  return {all:all,flagged:kept,leans:leans,extra:dropped.length,held:held,noLine:noLine,excluded:excluded,analyzed:analyzed,srcSO:srcSO,srcGS:srcGS,srcESPN:srcESPN};
 }
 
 function gameLabel(g){ return g.away.abbr+' @ '+g.home.abbr; }
@@ -794,7 +817,7 @@ function renderOutput(track){
   var out=$('output'), h='';
   var withLine=R.all.length-R.noLine.length;
   h+='<div class="cards-wrap">';
-  h+='<div class="sumline"><b>'+R.analyzed+'</b> players analyzed &middot; <b>'+R.flagged.length+'</b> flagged'+(R.extra?' (+'+R.extra+' more below the cap)':'')+' &middot; '+withLine+' with a posted line ('+R.srcESPN+' from ESPN, '+R.srcSO+' from props page, '+R.srcGS+' from search) &middot; '+R.noLine.length+' without a line (see action lines)';
+  h+='<div class="sumline"><b>'+R.analyzed+'</b> players analyzed &middot; <b>'+R.flagged.length+'</b> flagged'+(R.leans&&R.leans.length?' (+'+R.leans.length+' leans)':'')+(R.extra?' (+'+R.extra+' more below the cap)':'')+' &middot; '+withLine+' with a posted line ('+R.srcESPN+' from ESPN, '+R.srcSO+' from props page, '+R.srcGS+' from search) &middot; '+R.noLine.length+' without a line (see action lines)';
   if(R.held.length) h+=' &middot; <b>'+R.held.length+'</b> held back (model and line disagree sharply, likely missed news: '+R.held.slice(0,4).map(function(r){ return escH(r.c.name); }).join(', ')+(R.held.length>4?'...':'')+')';
   if(R.excluded.length) h+=' &middot; '+R.excluded.length+' excluded (out/resting)';
   h+='<br>Matchup data: '+(S.defense?'<b>'+escH(S.defense.season)+'</b> opponent shooting table':'<b>not available</b> (confidence capped at 4 stars)')+' &middot; ESPN props: '+escH(S.espnNote||'not loaded')+' &middot; Props page: '+escH(S.soNote||'not read')+' &middot; Min blended edge '+CFG.MIN_EDGE+'pp (model '+Math.round(CFG.MODEL_WEIGHT*100)+'% / market '+Math.round((1-CFG.MODEL_WEIGHT)*100)+'%) &middot; No pick cap &middot; Tracker imports '+CFG.TRACK_MIN_STARS+'+ stars</div>';
@@ -836,6 +859,18 @@ function renderOutput(track){
     });
   }
 
+  // leans: edge between LEAN_EDGE and MIN_EDGE, or a 3rd+ pick on the same team and side
+  if(R.leans&&R.leans.length){
+    h+='<div class="cards-wrap"><div class="recs-label" style="margin-top:14px;">Leans ('+R.leans.length+') &mdash; edge '+CFG.LEAN_EDGE+'&ndash;'+CFG.MIN_EDGE+'pp. Weaker than picks; tracked separately.</div><div class="recs-list">';
+    R.leans.forEach(function(r,i){
+      var b=r.best;
+      h+='<div class="rec" style="border-left-color:var(--muted);"><div class="rec-top"><div class="rec-type" style="color:var(--muted);">LEAN &mdash; '+escH(r.c.name)+' ('+escH(r.side.team.abbr)+') &middot; '+escH(gameLabel(r.game))+'</div></div>';
+      h+='<div class="rec-body"><b>'+b.side+' '+r.line+'</b> ('+fmtOdds(b.odds)+(r.book?', '+escH(r.book):'')+') &middot; proj '+fmt1(r.mean)+' &middot; P('+b.side.toLowerCase()+') '+pct0(b.win)+' &middot; edge '+signed(b.edge)+'pp'+(r.leanWhy?' &middot; '+escH(r.leanWhy):'')+'</div>';
+      h+='<button class="mini-btn" onclick="trackLean('+i+')">+ TRACK AS LEAN</button></div>';
+    });
+    h+='</div></div>';
+  }
+
   // action lines for players with no posted line
   if(R.noLine.length){
     var nl=R.noLine.filter(function(r){ return r.action; }).sort(function(a,b){ return (b.action.stars-a.action.stars)||(b.prof.baseMin-a.prof.baseMin); });
@@ -866,10 +901,15 @@ function renderOutput(track){
   }
   h+='</div>';
   out.innerHTML=h;
-  if(track){ var added=importPicks(R.flagged); S.lastAdded=added; }
+  if(track){ var added=importPicks(R.flagged); S.lastAdded=added; if(CFG.TRACK_LEANS) importPicks(R.leans||[],false,true); }
   return R;
 }
 
+function trackLean(i){
+  var R=S.lastCompute; if(!R||!R.leans||!R.leans[i]) return;
+  var n=importPicks([R.leans[i]],true,true);
+  setStatus(n?'Lean added to tracker (kept out of the main record).':'Already in tracker.',false);
+}
 function trackPick(i){
   var R=S.lastCompute; if(!R||!R.flagged[i]) return;
   var n=importPicks([R.flagged[i]],true);
@@ -973,10 +1013,16 @@ async function getDefense(force){
     'For every team extract: opp2p (opponent 2P%), opp3p (opponent 3P%), oppFta (opponent free throw attempts per game). Also return the league average row as "league".\n'+
     'Use decimals for percentages (0.356 not 35.6). Use the full team names exactly as the page shows them.\n'+
     'Return ONLY one JSON object, no markdown, in this shape: {"season":"2025-26","teams":{"Boston Celtics":{"opp2p":0.53,"opp3p":0.36,"oppFta":22.1}},"league":{"opp2p":0.54,"opp3p":0.36,"oppFta":22.0}}';
-  var r=await geminiCall(CFG.SEARCH_MODELS,prompt,{urlContext:true,maxTokens:8192,temp:0});
-  var d=validateDefense(extractObject(r.text));
-  if(!d) throw new Error('Opponent shooting table could not be read ('+r.model+').');
-  cacheSet(key,d); S.defenseNote='fresh via '+r.model; return d;
+  var d=null, usedModel='', lastErr=null;
+  for(var mi=0;mi<CFG.SEARCH_MODELS.length&&!d;mi++){
+    try{
+      var r=await geminiCall([CFG.SEARCH_MODELS[mi]],prompt,{urlContext:true,maxTokens:8192,temp:0});
+      d=validateDefense(extractObject(r.text));
+      if(d) usedModel=r.model; else lastErr=new Error('Opponent shooting table could not be read ('+r.model+').');
+    }catch(e){ lastErr=e; if(/rejected the API key/.test(e.message)) throw e; }
+  }
+  if(!d) throw lastErr||new Error('Opponent shooting table could not be read.');
+  cacheSet(key,d); S.defenseNote='fresh via '+usedModel; return d;
 }
 
 /* ---- ESPN player prop feed (DraftKings): primary line source, free, matched by athlete id ---- */
@@ -1086,7 +1132,7 @@ function countGaps(){
   return gaps;
 }
 
-/* ---- props pages (ScoresAndOdds + Covers) via URL context: fallback line source ---- */
+/* ---- props page (ScoresAndOdds) via URL context: fallback line source ---- */
 function validateSO(arr){
   var map={}, n=0;
   (arr||[]).forEach(function(p){
@@ -1112,9 +1158,9 @@ async function getPropsPage(force){
     var c=cacheGet(key); if(c){ S.soNote='cached ('+Object.keys(c).length+' lines)'; return c; }
     var ne=lsGet('hbs_so_empty_'+S.date,0); if(ne&&Date.now()-ne<20*60000){ S.soNote='page had no points lines '+Math.max(1,Math.round((Date.now()-ne)/60000))+' min ago (re-checks after 20 min or on Refresh Lines)'; return {}; }
   }
-  var prompt='Read these pages: '+CFG.SO_URL+' and '+CFG.COVERS_URL+'\n'+
-    'They list NBA player prop lines from several sportsbooks. Extract ONLY the player POINTS props for the games listed (ignore rebounds, assists, threes, combined stats and every other stat). '+
-    'For each player return the best OVER line, odds and sportsbook, and the best UNDER line, odds and sportsbook, exactly as the page shows them (the over and under can come from different books and can have different lines). Include the team abbreviation. If both pages list a player, use the better price for each side. If one page cannot be loaded, use the other.\n'+
+  var prompt='Read this page: '+CFG.SO_URL+'\n'+
+    'It lists NBA player prop lines from several sportsbooks. Extract ONLY the player POINTS props for the games listed (ignore rebounds, assists, threes, combined stats and every other stat). '+
+    'For each player return the best OVER line, odds and sportsbook, and the best UNDER line, odds and sportsbook, exactly as the page shows them (the over and under can come from different books and can have different lines). Include the team abbreviation.\n'+
     'If the page has no player points lines (for example it says props are not available yet), return {"players":[]}. Do not guess or fill in numbers you cannot see on the page.\n'+
     'Return ONLY one JSON object, no markdown, in exactly this shape: {"players":[{"name":"Full Name","team":"MEM","stat":"points","overLine":23.5,"overOdds":-115,"overBook":"BetMGM","underLine":24.5,"underOdds":-119,"underBook":"DraftKings"}]}';
   var r=await geminiCall(CFG.SEARCH_MODELS,prompt,{urlContext:true,maxTokens:16000,temp:0});
@@ -1135,7 +1181,7 @@ function buildLinePrompt(chunk,strict){
   });
   return 'You are an NBA props research assistant. Today is '+S.date+'. Use Google Search to find the CURRENT player POINTS prop lines (over/under) for tonight\'s games and any late-breaking availability news.\n\n'+
     lines.join('\n')+'\n\n'+
-    (strict?'NOTE: a first pass could not find a points line for these players. Search each player by name (for example "<name> points prop line") and check sportsbook and prop-aggregator pages (DraftKings, FanDuel, BetMGM, Caesars, ScoresAndOdds, Covers, Action Network, OddsShark). Report a line only if you actually see one for tonight\'s game.\n\n':'')+
+    (strict?'NOTE: a first pass could not find a points line for these players. Search each player by name (for example "<name> points prop line") and check sportsbook and prop-aggregator pages (DraftKings, FanDuel, BetMGM, Caesars, ScoresAndOdds, Action Network, OddsShark). Report a line only if you actually see one for tonight\'s game.\n\n':'')+
     'RULES:\n'+
     '- Only the standard main points line (over/under priced near -110 each side). Never an alternate or "X+" ladder line.\n'+
     '- Prefer DraftKings, FanDuel, BetMGM, Caesars or ESPN BET. Name the sportsbook for every line.\n'+
@@ -1489,9 +1535,9 @@ async function checkSources(){
     }catch(e){ no('Gemini page reading (Basketball-Reference opponent table)',e.message.slice(0,200)+' - matchup tilt will be OFF and confidence capped at 4 stars.'); }
     try{
       var pm=await getPropsPage(true), pn=Object.keys(pm).length;
-      if(pn>0) ok('Gemini page reading (ScoresAndOdds + Covers props pages)','Read '+pn+' player points lines. This is the primary line source.');
-      else no('Gemini page reading (ScoresAndOdds + Covers props pages)','The page was read but listed no points lines - props may not be posted yet. The bot falls back to Google search plus action lines.');
-    }catch(e){ no('Gemini page reading (ScoresAndOdds + Covers props pages)',e.message.slice(0,200)+' - the bot falls back to Google search plus action lines.'); }
+      if(pn>0) ok('Gemini page reading (ScoresAndOdds props page)','Read '+pn+' player points lines. This is the primary line source.');
+      else no('Gemini page reading (ScoresAndOdds props page)','The page was read but listed no points lines - props may not be posted yet. The bot falls back to Google search plus action lines.');
+    }catch(e){ no('Gemini page reading (ScoresAndOdds props page)',e.message.slice(0,200)+' - the bot falls back to Google search plus action lines.'); }
   }
   $('checkBtn').disabled=false; setStatus('Source check finished.',false);
 }
@@ -1501,15 +1547,15 @@ async function checkSources(){
    ===================================================================== */
 function loadBets(){ return lsGet('hbs_bets',[]); }
 function saveBets(b){ lsSet('hbs_bets',b); }
-function importPicks(list,manual){
+function importPicks(list,manual,lean){
   var bets=loadBets(), added=0;
   list.forEach(function(r){
     if(!r.best) return;
-    if(!manual&&r.stars<CFG.TRACK_MIN_STARS) return;
+    if(!manual&&!lean&&r.stars<CFG.TRACK_MIN_STARS) return;
     var dup=bets.some(function(b){ return b.date===S.date&&b.player===r.c.name&&b.side===r.best.side; });
     if(dup) return;
     bets.push({id:Date.now()+Math.random(),date:S.date,game:gameLabel(r.game),player:r.c.name,team:r.side.team.abbr,side:r.best.side,line:r.line,
-               odds:r.best.odds,book:r.book||'',src:'line',alt:!!r.alt,pick:r.best.side+' '+r.line+' PTS'+(r.alt?' (alt)':''),conf:r.stars,proj:Math.round(r.mean*10)/10,median:r.median,edge:Math.round(r.best.edge*10)/10,result:'P'});
+               odds:r.best.odds,book:r.book||'',src:'line',lean:!!lean,alt:!!r.alt,pick:r.best.side+' '+r.line+' PTS'+(r.alt?' (alt)':''),conf:r.stars,proj:Math.round(r.mean*10)/10,median:r.median,edge:Math.round(r.best.edge*10)/10,result:'P'});
     added++;
   });
   saveBets(bets); updateTrackerBadge(); return added;
@@ -1537,7 +1583,8 @@ function renderTracker(){
     $('perfGrid').innerHTML=''; updateSummaryStats(bets); return;
   }
   bets.sort(function(a,b){ if(a.result==='P'&&b.result!=='P') return -1; if(a.result!=='P'&&b.result==='P') return 1; return b.date.localeCompare(a.date); });
-  updateSummaryStats(bets); renderPerfGrid(bets);
+  var mainBets=bets.filter(function(b){ return !b.lean; }), leanBets=bets.filter(function(b){ return b.lean; });
+  updateSummaryStats(mainBets); renderPerfGrid(mainBets,leanBets);
   var h='<table class="bets-table"><thead><tr><th>Date</th><th>Game</th><th>Player</th><th>Pick</th><th>Odds</th><th>Conf</th><th>Proj</th><th>Result</th><th></th></tr></thead><tbody>';
   bets.forEach(function(b){
     var ip=b.result==='P';
@@ -1545,7 +1592,7 @@ function renderTracker(){
     h+='<td style="font-family:var(--mono);font-size:11px;color:var(--muted);white-space:nowrap;">'+escH(b.date)+'</td>';
     h+='<td style="font-size:12px;">'+escH(b.game)+'</td>';
     h+='<td style="font-size:12px;">'+escH(b.player)+' <span class="type-badge">'+escH(b.team)+'</span></td>';
-    h+='<td style="font-size:12px;">'+(ip?'<span class="pending-dot"></span>':'')+escH(b.pick)+(b.src==='action'?' <span class="type-badge">ACTION</span>':'')+'</td>';
+    h+='<td style="font-size:12px;">'+(ip?'<span class="pending-dot"></span>':'')+escH(b.pick)+(b.src==='action'?' <span class="type-badge">ACTION</span>':'')+(b.lean?' <span class="type-badge">LEAN</span>':'')+'</td>';
     h+='<td style="font-family:var(--mono);font-size:11px;">'+escH(fmtOdds(b.odds))+'</td>';
     h+='<td><span class="conf-badge c'+b.conf+'">'+b.conf+'/5</span></td>';
     h+='<td style="font-family:var(--mono);font-size:11px;color:var(--muted);">'+escH(b.proj)+'</td>';
@@ -1564,7 +1611,7 @@ function updateSummaryStats(bets){
   $('ts-pushes').textContent=x+' ('+p+' pending)'; $('ts-pct').textContent=pct;
   var uel=$('ts-units'); uel.textContent=(units>=0?'+':'')+units.toFixed(2); uel.style.color=units>=0?'var(--green)':'var(--red)';
 }
-function renderPerfGrid(bets){
+function renderPerfGrid(bets,leanBets){
   var conf={}, side={}, dates={}, src={};
   bets.forEach(function(b){
     if(b.result!=='W'&&b.result!=='L') return;
@@ -1586,6 +1633,11 @@ function renderPerfGrid(bets){
   h+=card('By Side',Object.keys(side),function(k){ return escH(k); },side);
   h+=card('By Source',Object.keys(src),function(k){ return escH(k); },src);
   h+=card('By Date (Recent)',Object.keys(dates).sort().reverse().slice(0,7),function(k){ return escH(k); },dates);
+  if(leanBets&&leanBets.length){
+    var lw=0,ll=0,lu=0; leanBets.forEach(function(b){ if(b.result==='W'){ lw++; lu+=unitsFor(b); } else if(b.result==='L'){ ll++; lu+=unitsFor(b); } });
+    var lt=lw+ll, lp=lt>0?Math.round(lw/lt*100)+'%':'-';
+    h+='<div class="perf-card"><div class="perf-card-title">Leans (not in the record above)</div><div class="perf-row"><span class="perf-row-label">'+leanBets.length+' tracked</span><span class="perf-row-val" style="color:var(--muted);">'+lw+'-'+ll+' ('+lp+') '+(lu>=0?'+':'')+lu.toFixed(1)+'u</span></div></div>';
+  }
   $('perfGrid').innerHTML=h;
 }
 
@@ -1595,7 +1647,7 @@ function renderPerfGrid(bets){
 (function init(){
   var k=lsGet('hbs_key',null); if(k){ $('apiKey').value=k; }
   onKeyInput(); updateTrackerBadge();
-  $('rulesBox').innerHTML='Min edge: '+CFG.MIN_EDGE+' pp after blending ('+Math.round(CFG.MODEL_WEIGHT*100)+'% model / '+Math.round((1-CFG.MODEL_WEIGHT)*100)+'% market)<br>Pick cap: none<br>Players per team: top '+CFG.PLAYERS_PER_TEAM+' plus '+CFG.DEPTH_PER_TEAM+' depth players when a line is posted<br>Alternate lines: considered from ESPN ladder<br><br>Tracked at: '+CFG.TRACK_MIN_STARS+'+ stars<br>Early-season cap: 3 stars under '+CFG.EARLY_GP+' games<br>Matchup tilt cap: &plusmn;'+Math.round(CFG.TILT_CAP*100)+'%<br>Lines: ESPN (DraftKings, then other ESPN books, then ladder estimate), then props page, then search, then action lines<br>Gemini calls per run: none if ESPN covers everyone; otherwise only for the gaps';
+  $('rulesBox').innerHTML='Min edge for a pick: '+CFG.MIN_EDGE+' pp after blending; leans '+CFG.LEAN_EDGE+'-'+CFG.MIN_EDGE+' pp ('+Math.round(CFG.MODEL_WEIGHT*100)+'% model / '+Math.round((1-CFG.MODEL_WEIGHT)*100)+'% market)<br>Pick cap: none (3rd+ pick on one team and side needs +'+CFG.CORR_EXTRA_EDGE+' pp)<br>Projection pulled toward the line when they differ by over '+CFG.SHRINK_START+' pts<br>Players per team: top '+CFG.PLAYERS_PER_TEAM+' plus '+CFG.DEPTH_PER_TEAM+' depth players when a line is posted<br>Alternate lines: considered from ESPN ladder<br><br>Tracked at: '+CFG.TRACK_MIN_STARS+'+ stars<br>Early-season cap: 3 stars under '+CFG.EARLY_GP+' games<br>Matchup tilt cap: &plusmn;'+Math.round(CFG.TILT_CAP*100)+'%<br>Lines: ESPN (DraftKings, then other ESPN books, then ladder estimate), then props page, then search, then action lines<br>Gemini calls per run: none if ESPN covers everyone; otherwise only for the gaps';
 })();
 </script>
 </body>
