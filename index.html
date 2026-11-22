@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Hoops Bet Scout v2.1</title>
+<title>Hoops Bet Scout v2.2</title>
 <style>
 /* system fonts - no external dependency */
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
@@ -155,7 +155,7 @@ details.more .line:last-child{border-bottom:none;}
     <div class="logo">&#127936;</div>
     <div>
       <span class="app-name">Hoops Bet Scout</span>
-      <span class="app-sub">// v2.1 &middot; NBA player points props &middot; Gemini + ESPN &middot; Free</span>
+      <span class="app-sub">// v2.2 &middot; NBA player points props &middot; Gemini + ESPN &middot; Free</span>
     </div>
   </div>
 </div>
@@ -252,10 +252,14 @@ var CFG = {
   CAND_PER_TEAM: 8,        // profiled per team so injuries can swap players without new ESPN pulls
   MIN_EDGE: 6.5,           // pp over break-even AFTER blending (147-bet review: picks under 6.5pp went 17-26, 6.5pp and up went 63-41)
   LEAN_EDGE: 4.5,          // picks between LEAN_EDGE and MIN_EDGE are shown as Leans, tracked separately
-  TRACK_LEANS: false,      // true = import leans to the tracker automatically (flagged LEAN, kept out of the main record)
+  TRACK_LEANS: true,       // true = import tier/stack leans to the tracker automatically (flagged LEAN, kept out of the main record)
+  TRACK_LEAN_KINDS: ['tier','stack'],   // which leans are auto-tracked; low-edge leans stay manual (button)
+  PICK_MIN_LINE: 13,       // OVER picks on lines under this are role-player overs: shown as Leans (v2.2)
+  PICK_MAX_REL_GAP: 0.35,  // model more than 35% away from the line: shown as a Lean (v2.2)
+  STACK_EXTRA_EDGE: 2.0,   // 4th pick on the same side in one game (both teams) needs this much extra edge; 5th+ are always Leans
   STAR4_EDGE: 6.5, STAR5_EDGE: 6.5,
   BIG_EDGE: 12,            // edges this large were 10-10: capped at 4 stars and flagged for a news check
-  SHRINK_START: 3, SHRINK_SPAN: 4, SHRINK_MAX: 0.4,   // projection is pulled toward the line when it differs by more than SHRINK_START pts (up to 40% at +4 more)
+  SHRINK_REL_START: 0.20, SHRINK_REL_SPAN: 0.20, SHRINK_MAX: 0.5,   // projection is pulled toward the line when it is >20% away (relative to the line), up to 50% at 40% away
   CORR_EXTRA_EDGE: 1.5,    // 3rd+ pick on the same team and side in a game needs this much extra edge (otherwise shown as a Lean)
   MODEL_WEIGHT: 0.65,      // share of the model in the blended win probability (rest = de-vigged market)
   ACTION_EDGE: 5,          // raw-model edge used for action lines (no market to blend with)
@@ -719,7 +723,8 @@ function evaluatePlayer(c,side,game){
   var hasNews=(news!=='none')||cls==='questionable'||cls==='doubtful';
   if(gap>hard||(gap>soft&&hasNews)){ res.held=true; res.gap=gap; return res; }
   if(gap>soft){ caps.push({max:3,why:'large model/line gap',side:'both'}); flags.push('Large model/line gap ('+fmt1(gap)+' pts)'); }
-  var shrinkF=1-CFG.SHRINK_MAX*clamp((gap-CFG.SHRINK_START)/CFG.SHRINK_SPAN,0,1);
+  var relGap=gap/Math.max(1,line); res.relGap=relGap;
+  var shrinkF=1-CFG.SHRINK_MAX*clamp((relGap-CFG.SHRINK_REL_START)/CFG.SHRINK_REL_SPAN,0,1);
   if(shrinkF<1){                                    // when the model disagrees sharply with the market, trust the market more
     var delta=(shrinkF-1)*(st.mean-line);
     sim=sim.map(function(x){ return Math.max(0,Math.round(x+delta)); }); res.sim=sim; res.shrunk=Math.abs(delta);
@@ -786,11 +791,32 @@ function computeAll(){
       });
     });
   });
+  // v2.2 tiering: role-player overs and picks far from the market are Leans, not Picks
+  leans.forEach(function(r){ r.leanKind='edge'; if(!r.leanWhy) r.leanWhy='edge under the pick threshold ('+fmt1(r.need)+'pp)'; });
+  var tiered=[];
+  flagged.forEach(function(r){
+    var L=(r.alt&&r.altOf!==null&&r.altOf!==undefined)?r.altOf:r.line, why=[];
+    if(r.best.side==='OVER'&&L<CFG.PICK_MIN_LINE) why.push('role-player over (line '+L+' is under '+CFG.PICK_MIN_LINE+')');
+    if(r.relGap>CFG.PICK_MAX_REL_GAP) why.push('model is '+Math.round(r.relGap*100)+'% away from the line');
+    if(why.length){ r.demoted=true; r.leanKind='tier'; r.leanWhy=why.join('; '); tiered.push(r); }
+  });
+  tiered.forEach(function(r){ leans.push(r); });
+  flagged=flagged.filter(function(r){ return !r.demoted; });
   var tg={};
   flagged.forEach(function(r){ var k=r.game.id+'|'+r.side.team.id+'|'+r.best.side; (tg[k]=tg[k]||[]).push(r); });
   Object.keys(tg).forEach(function(k){
     tg[k].sort(function(a,b){ return b.best.edge-a.best.edge; }).forEach(function(r,i){
-      if(i>=2&&r.best.edge<r.need+CFG.CORR_EXTRA_EDGE){ r.demoted=true; r.leanWhy='3rd+ pick on the same team and side needs '+fmt1(r.need+CFG.CORR_EXTRA_EDGE)+'pp'; }
+      if(i>=2&&r.best.edge<r.need+CFG.CORR_EXTRA_EDGE){ r.demoted=true; r.leanKind='corr'; r.leanWhy='3rd+ pick on the same team and side needs '+fmt1(r.need+CFG.CORR_EXTRA_EDGE)+'pp'; }
+    });
+  });
+  flagged.filter(function(r){ return r.demoted; }).forEach(function(r){ leans.push(r); });
+  flagged=flagged.filter(function(r){ return !r.demoted; });
+  // v2.2 game-level stacking: picks on the same side in one game (both teams) are one bet on the game script
+  var gg={};
+  flagged.forEach(function(r){ var k=r.game.id+'|'+r.best.side; (gg[k]=gg[k]||[]).push(r); });
+  Object.keys(gg).forEach(function(k){
+    gg[k].sort(function(a,b){ return b.best.edge-a.best.edge; }).forEach(function(r,i){
+      if(i>=4||(i===3&&r.best.edge<r.need+CFG.STACK_EXTRA_EDGE)){ r.demoted=true; r.leanKind='stack'; r.leanWhy='stacked: '+(i+1)+'th '+r.best.side.toLowerCase()+' pick in this game'+(i===3?' needs '+fmt1(r.need+CFG.STACK_EXTRA_EDGE)+'pp':''); }
     });
   });
   flagged.filter(function(r){ return r.demoted; }).forEach(function(r){ leans.push(r); });
@@ -859,9 +885,9 @@ function renderOutput(track){
     });
   }
 
-  // leans: edge between LEAN_EDGE and MIN_EDGE, or a 3rd+ pick on the same team and side
+  // leans: low edge, role-player overs, model far from the line, or stacked picks
   if(R.leans&&R.leans.length){
-    h+='<div class="cards-wrap"><div class="recs-label" style="margin-top:14px;">Leans ('+R.leans.length+') &mdash; edge '+CFG.LEAN_EDGE+'&ndash;'+CFG.MIN_EDGE+'pp. Weaker than picks; tracked separately.</div><div class="recs-list">';
+    h+='<div class="cards-wrap"><div class="recs-label" style="margin-top:14px;">Leans ('+R.leans.length+') &mdash; role-player overs (line under '+CFG.PICK_MIN_LINE+'), model far from the line, stacked picks, or edge '+CFG.LEAN_EDGE+'&ndash;'+CFG.MIN_EDGE+'pp. Weaker than picks; tracked separately.</div><div class="recs-list">';
     R.leans.forEach(function(r,i){
       var b=r.best;
       h+='<div class="rec" style="border-left-color:var(--muted);"><div class="rec-top"><div class="rec-type" style="color:var(--muted);">LEAN &mdash; '+escH(r.c.name)+' ('+escH(r.side.team.abbr)+') &middot; '+escH(gameLabel(r.game))+'</div></div>';
@@ -901,7 +927,7 @@ function renderOutput(track){
   }
   h+='</div>';
   out.innerHTML=h;
-  if(track){ var added=importPicks(R.flagged); S.lastAdded=added; if(CFG.TRACK_LEANS) importPicks(R.leans||[],false,true); }
+  if(track){ var added=importPicks(R.flagged); S.lastAdded=added; if(CFG.TRACK_LEANS) importPicks((R.leans||[]).filter(function(r){ return CFG.TRACK_LEAN_KINDS.indexOf(r.leanKind)>=0; }),false,true); }
   return R;
 }
 
@@ -1555,7 +1581,8 @@ function importPicks(list,manual,lean){
     var dup=bets.some(function(b){ return b.date===S.date&&b.player===r.c.name&&b.side===r.best.side; });
     if(dup) return;
     bets.push({id:Date.now()+Math.random(),date:S.date,game:gameLabel(r.game),player:r.c.name,team:r.side.team.abbr,side:r.best.side,line:r.line,
-               odds:r.best.odds,book:r.book||'',src:'line',lean:!!lean,alt:!!r.alt,pick:r.best.side+' '+r.line+' PTS'+(r.alt?' (alt)':''),conf:r.stars,proj:Math.round(r.mean*10)/10,median:r.median,edge:Math.round(r.best.edge*10)/10,result:'P'});
+               odds:r.best.odds,book:r.book||'',src:'line',lean:!!lean,alt:!!r.alt,pick:r.best.side+' '+r.line+' PTS'+(r.alt?' (alt)':''),conf:r.stars,proj:Math.round(r.mean*10)/10,median:r.median,edge:Math.round(r.best.edge*10)/10,result:'P',
+               ver:'2.2',kind:r.leanKind||'',why:r.leanWhy||'',mw:Math.round((r.best.modelWin||0)*1000)/10,mk:Math.round((r.best.mktWin||0)*1000)/10,rel:Math.round((r.relGap||0)*100)/100,depth:!!r.c._depth,shr:Math.round((r.shrunk||0)*10)/10});
     added++;
   });
   saveBets(bets); updateTrackerBadge(); return added;
@@ -1647,7 +1674,7 @@ function renderPerfGrid(bets,leanBets){
 (function init(){
   var k=lsGet('hbs_key',null); if(k){ $('apiKey').value=k; }
   onKeyInput(); updateTrackerBadge();
-  $('rulesBox').innerHTML='Min edge for a pick: '+CFG.MIN_EDGE+' pp after blending; leans '+CFG.LEAN_EDGE+'-'+CFG.MIN_EDGE+' pp ('+Math.round(CFG.MODEL_WEIGHT*100)+'% model / '+Math.round((1-CFG.MODEL_WEIGHT)*100)+'% market)<br>Pick cap: none (3rd+ pick on one team and side needs +'+CFG.CORR_EXTRA_EDGE+' pp)<br>Projection pulled toward the line when they differ by over '+CFG.SHRINK_START+' pts<br>Players per team: top '+CFG.PLAYERS_PER_TEAM+' plus '+CFG.DEPTH_PER_TEAM+' depth players when a line is posted<br>Alternate lines: considered from ESPN ladder<br><br>Tracked at: '+CFG.TRACK_MIN_STARS+'+ stars<br>Early-season cap: 3 stars under '+CFG.EARLY_GP+' games<br>Matchup tilt cap: &plusmn;'+Math.round(CFG.TILT_CAP*100)+'%<br>Lines: ESPN (DraftKings, then other ESPN books, then ladder estimate), then props page, then search, then action lines<br>Gemini calls per run: none if ESPN covers everyone; otherwise only for the gaps';
+  $('rulesBox').innerHTML='Min edge for a pick: '+CFG.MIN_EDGE+' pp after blending; leans '+CFG.LEAN_EDGE+'-'+CFG.MIN_EDGE+' pp ('+Math.round(CFG.MODEL_WEIGHT*100)+'% model / '+Math.round((1-CFG.MODEL_WEIGHT)*100)+'% market)<br>Pick cap: none (3rd+ pick on one team and side needs +'+CFG.CORR_EXTRA_EDGE+' pp)<br>Projection pulled toward the line when it is over '+Math.round(CFG.SHRINK_REL_START*100)+'% away (up to '+Math.round(CFG.SHRINK_MAX*100)+'% at '+Math.round((CFG.SHRINK_REL_START+CFG.SHRINK_REL_SPAN)*100)+'%)<br>Picks vs Leans: overs on lines under '+CFG.PICK_MIN_LINE+' and models over '+Math.round(CFG.PICK_MAX_REL_GAP*100)+'% from the line are Leans<br>Stacking: 4th same-side pick in a game needs +'+CFG.STACK_EXTRA_EDGE+' pp, 5th+ are Leans<br>Players per team: top '+CFG.PLAYERS_PER_TEAM+' plus '+CFG.DEPTH_PER_TEAM+' depth players when a line is posted<br>Alternate lines: considered from ESPN ladder<br><br>Tracked at: '+CFG.TRACK_MIN_STARS+'+ stars<br>Early-season cap: 3 stars under '+CFG.EARLY_GP+' games<br>Matchup tilt cap: &plusmn;'+Math.round(CFG.TILT_CAP*100)+'%<br>Lines: ESPN (DraftKings, then other ESPN books, then ladder estimate), then props page, then search, then action lines<br>Gemini calls per run: none if ESPN covers everyone; otherwise only for the gaps';
 })();
 </script>
 </body>
