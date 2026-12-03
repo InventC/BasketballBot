@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Hoops Bet Scout v2.2</title>
+<title>Hoops Bet Scout v2.3</title>
 <style>
 /* system fonts - no external dependency */
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
@@ -155,7 +155,7 @@ details.more .line:last-child{border-bottom:none;}
     <div class="logo">&#127936;</div>
     <div>
       <span class="app-name">Hoops Bet Scout</span>
-      <span class="app-sub">// v2.2 &middot; NBA player points props &middot; Gemini + ESPN &middot; Free</span>
+      <span class="app-sub">// v2.3 &middot; NBA player points props &middot; Gemini + ESPN &middot; Free</span>
     </div>
   </div>
 </div>
@@ -244,8 +244,8 @@ details.more .line:last-child{border-bottom:none;}
    CONFIG - tweak here if needed
    ===================================================================== */
 var CFG = {
-  SEARCH_MODELS: ['gemini-2.5-flash', 'gemini-2.5-flash-lite'], // tried in order; falls through on 429/404/503
-  PARSE_MODEL: 'gemini-2.5-flash-lite',                          // no-search JSON repair fallback
+  SEARCH_MODELS: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'], // tried in order; falls through on 429/404/503 (2.5 models were shut down Dec 1 2026). To try Hydrogen: put 'gemini-4-hydrogen' first
+  PARSE_MODEL: 'gemini-3.5-flash-lite',                          // no-search JSON repair fallback
   GAMES_PER_CALL: 2,       // games per Gemini search call (fewer calls = less free-tier quota)
   PLAYERS_PER_TEAM: 4,
   DEPTH_PER_TEAM: 2,       // extra players ranked next on each team, analyzed only when a posted line already exists (no extra Gemini calls)
@@ -964,7 +964,8 @@ function trackAction(i,side){
 async function geminiCall(models,prompt,opts){
   opts=opts||{}; var key=getKey(); if(!key) throw new Error('No API key set');
   var tools=[]; if(opts.search) tools.push({googleSearch:{}}); if(opts.urlContext) tools.push({urlContext:{}});
-  var body={contents:[{role:'user',parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:opts.maxTokens||8192,temperature:opts.temp===undefined?0.2:opts.temp}};
+  // Gemini 3.x: temperature/top_p/top_k are deprecated (not sent). Thinking tokens count toward maxOutputTokens, so the budget is doubled.
+  var body={contents:[{role:'user',parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:Math.min(32768,(opts.maxTokens||8192)*2)}};
   if(tools.length) body.tools=tools;
   var lastErr=null;
   for(var i=0;i<models.length;i++){
@@ -974,13 +975,15 @@ async function geminiCall(models,prompt,opts){
       if(res.ok){
         var data=await res.json(); var cand=(data.candidates||[])[0];
         if(!cand){ lastErr=new Error(model+': no candidates returned'); break; }
-        var text=((cand.content||{}).parts||[]).filter(function(p){return p.text;}).map(function(p){return p.text;}).join('');
+        var text=((cand.content||{}).parts||[]).filter(function(p){return p.text&&!p.thought;}).map(function(p){return p.text;}).join('');
+        if(!text&&cand.finishReason==='MAX_TOKENS'){ lastErr=new Error(model+': response was cut off before any answer (thinking used the token budget)'); break; }
         return {text:text,model:model,data:data,cand:cand};
       }
       var err={}; try{ err=await res.json(); }catch(e){}
       var msg=(err.error&&err.error.message)||('HTTP '+res.status);
       if(/api key/i.test(msg)||res.status===401||res.status===403){ throw new Error('Gemini rejected the API key: '+msg); }
       lastErr=new Error(model+': '+msg); lastErr.status=res.status;
+      if(opts.search&&((res.status===400&&/search|ground|tool|not (supported|available)|free tier/i.test(msg))||(res.status===429&&/limit:\s*0|ground|search/i.test(msg)))) lastErr.noSearch=true;   // Google Search is not offered on the free tier for newer models
       if(res.status===503&&attempt===0){ await sleep(2500); continue; }
       break;
     }
@@ -1485,10 +1488,15 @@ async function startAnalysis(force){
 async function runChunks(){
   var s=S.chunk; if(!s) return;
   while(s.idx<s.list.length){
+    if(S.noSearch){ s.idx=s.list.length; s.passDone=true; break; }
     setStatus('Searching prop lines - chunk '+(s.idx+1)+' of '+s.list.length+'...',true);
     try{
       await runLineChunk(s.list[s.idx],s.force);
     }catch(e){
+      if(e.noSearch){                                   // free tier has no Google Search: carry on with ESPN + props page + action lines
+        S.noSearch=true; S.soNote=(S.soNote||'')+' | Google search not available on this key/model - skipped';
+        s.idx=s.list.length; s.passDone=true; break;
+      }
       pauseTimer(); S.running=false; unlockUI(); renderOutput(false);
       setStatus('Chunk '+(s.idx+1)+' failed: '+e.message,false);
       showResume('RESUME AT CHUNK '+(s.idx+1)+' of '+s.list.length);
@@ -1498,11 +1506,11 @@ async function runChunks(){
     s.idx++; renderOutput(false);
     if(s.idx<s.list.length) await sleep(2500);
   }
-  if(!s.passDone){ try{ await runSecondPass(s.force); }catch(e){ S.soNote=(S.soNote||'')+' | second pass failed: '+e.message.slice(0,80); } s.passDone=true; }
+  if(!s.passDone&&!S.noSearch){ try{ await runSecondPass(s.force); }catch(e){ S.soNote=(S.soNote||'')+' | second pass failed: '+e.message.slice(0,80); } s.passDone=true; }
   var R=renderOutput(true);
   stopTimer(); S.running=false; unlockUI(); hideResume();
   var added=S.lastAdded||0;
-  setStatus('Analysis complete - '+R.analyzed+' players - '+R.flagged.length+' flagged'+(added?' - '+added+' auto-tracked ('+CFG.TRACK_MIN_STARS+'+ stars)':'')+' - '+new Date().toLocaleTimeString(),false);
+  setStatus((S.noSearch?'(Google search unavailable - used ESPN + props page only) ':'')+'Analysis complete - '+R.analyzed+' players - '+R.flagged.length+' flagged'+(added?' - '+added+' auto-tracked ('+CFG.TRACK_MIN_STARS+'+ stars)':'')+' - '+new Date().toLocaleTimeString(),false);
 }
 async function resumeAnalysis(){
   if(S.running||!S.chunk) return;
@@ -1546,6 +1554,7 @@ async function checkSources(){
   if(sampleId){ try{ var gl=await getJSON(ESPN.gamelog(sampleId,cur-1),1); var pg=parseGameLog(gl,cur-1); ok('ESPN game logs',pg.length+' regular-season games parsed for the sample player'+(pg[0]?' (latest: '+pg[0].pts+' pts in '+pg[0].min+' min)':'')); }catch(e){ no('ESPN game logs',e.message); } }
   if(!getKey()){ no('Gemini','No API key entered - paste it above to test Gemini search and page reading.'); }
   else {
+    S.noSearch=false;
     for(var i=0;i<CFG.SEARCH_MODELS.length;i++){
       var m=CFG.SEARCH_MODELS[i];
       try{
@@ -1553,7 +1562,7 @@ async function checkSources(){
         var gm=r.cand.groundingMetadata, nq=gm&&gm.webSearchQueries?gm.webSearchQueries.length:0;
         if(nq>0) ok('Gemini search grounding - '+m,'Works (ran '+nq+' search quer'+(nq===1?'y':'ies')+').'); else ok('Gemini - '+m,'Responded but no search grounding was reported - lines may come from model memory, so treat them with extra care.');
         break;
-      }catch(e){ no('Gemini search - '+m,e.message.slice(0,200)); }
+      }catch(e){ if(e.noSearch){ S.noSearch=true; no('Gemini search - '+m,'Google Search is not offered on the free tier for this model (expected). The bot skips the search step and uses ESPN, the props page and action lines.'); break; } no('Gemini search - '+m,e.message.slice(0,200)); }
     }
     try{
       var df=await getDefense(true);
@@ -1562,8 +1571,8 @@ async function checkSources(){
     try{
       var pm=await getPropsPage(true), pn=Object.keys(pm).length;
       if(pn>0) ok('Gemini page reading (ScoresAndOdds props page)','Read '+pn+' player points lines. This is the primary line source.');
-      else no('Gemini page reading (ScoresAndOdds props page)','The page was read but listed no points lines - props may not be posted yet. The bot falls back to Google search plus action lines.');
-    }catch(e){ no('Gemini page reading (ScoresAndOdds props page)',e.message.slice(0,200)+' - the bot falls back to Google search plus action lines.'); }
+      else no('Gemini page reading (ScoresAndOdds props page)','The page was read but listed no points lines - props may not be posted yet. The bot falls back to Google search (if available) plus action lines.');
+    }catch(e){ no('Gemini page reading (ScoresAndOdds props page)',e.message.slice(0,200)+' - the bot falls back to Google search (if available) plus action lines.'); }
   }
   $('checkBtn').disabled=false; setStatus('Source check finished.',false);
 }
@@ -1674,7 +1683,7 @@ function renderPerfGrid(bets,leanBets){
 (function init(){
   var k=lsGet('hbs_key',null); if(k){ $('apiKey').value=k; }
   onKeyInput(); updateTrackerBadge();
-  $('rulesBox').innerHTML='Min edge for a pick: '+CFG.MIN_EDGE+' pp after blending; leans '+CFG.LEAN_EDGE+'-'+CFG.MIN_EDGE+' pp ('+Math.round(CFG.MODEL_WEIGHT*100)+'% model / '+Math.round((1-CFG.MODEL_WEIGHT)*100)+'% market)<br>Pick cap: none (3rd+ pick on one team and side needs +'+CFG.CORR_EXTRA_EDGE+' pp)<br>Projection pulled toward the line when it is over '+Math.round(CFG.SHRINK_REL_START*100)+'% away (up to '+Math.round(CFG.SHRINK_MAX*100)+'% at '+Math.round((CFG.SHRINK_REL_START+CFG.SHRINK_REL_SPAN)*100)+'%)<br>Picks vs Leans: overs on lines under '+CFG.PICK_MIN_LINE+' and models over '+Math.round(CFG.PICK_MAX_REL_GAP*100)+'% from the line are Leans<br>Stacking: 4th same-side pick in a game needs +'+CFG.STACK_EXTRA_EDGE+' pp, 5th+ are Leans<br>Players per team: top '+CFG.PLAYERS_PER_TEAM+' plus '+CFG.DEPTH_PER_TEAM+' depth players when a line is posted<br>Alternate lines: considered from ESPN ladder<br><br>Tracked at: '+CFG.TRACK_MIN_STARS+'+ stars<br>Early-season cap: 3 stars under '+CFG.EARLY_GP+' games<br>Matchup tilt cap: &plusmn;'+Math.round(CFG.TILT_CAP*100)+'%<br>Lines: ESPN (DraftKings, then other ESPN books, then ladder estimate), then props page, then search, then action lines<br>Gemini calls per run: none if ESPN covers everyone; otherwise only for the gaps';
+  $('rulesBox').innerHTML='Min edge for a pick: '+CFG.MIN_EDGE+' pp after blending; leans '+CFG.LEAN_EDGE+'-'+CFG.MIN_EDGE+' pp ('+Math.round(CFG.MODEL_WEIGHT*100)+'% model / '+Math.round((1-CFG.MODEL_WEIGHT)*100)+'% market)<br>Pick cap: none (3rd+ pick on one team and side needs +'+CFG.CORR_EXTRA_EDGE+' pp)<br>Projection pulled toward the line when it is over '+Math.round(CFG.SHRINK_REL_START*100)+'% away (up to '+Math.round(CFG.SHRINK_MAX*100)+'% at '+Math.round((CFG.SHRINK_REL_START+CFG.SHRINK_REL_SPAN)*100)+'%)<br>Picks vs Leans: overs on lines under '+CFG.PICK_MIN_LINE+' and models over '+Math.round(CFG.PICK_MAX_REL_GAP*100)+'% from the line are Leans<br>Stacking: 4th same-side pick in a game needs +'+CFG.STACK_EXTRA_EDGE+' pp, 5th+ are Leans<br>Players per team: top '+CFG.PLAYERS_PER_TEAM+' plus '+CFG.DEPTH_PER_TEAM+' depth players when a line is posted<br>Alternate lines: considered from ESPN ladder<br><br>Tracked at: '+CFG.TRACK_MIN_STARS+'+ stars<br>Early-season cap: 3 stars under '+CFG.EARLY_GP+' games<br>Matchup tilt cap: &plusmn;'+Math.round(CFG.TILT_CAP*100)+'%<br>Lines: ESPN (DraftKings, then other ESPN books, then ladder estimate), then props page, then Google search (only if the key allows it), then action lines<br>Gemini models: '+CFG.SEARCH_MODELS.join(' &rarr; ')+'<br>Gemini calls per run: none if ESPN covers everyone; otherwise only for the gaps';
 })();
 </script>
 </body>
