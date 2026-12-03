@@ -983,7 +983,7 @@ async function geminiCall(models,prompt,opts){
       var msg=(err.error&&err.error.message)||('HTTP '+res.status);
       if(/api key/i.test(msg)||res.status===401||res.status===403){ throw new Error('Gemini rejected the API key: '+msg); }
       lastErr=new Error(model+': '+msg); lastErr.status=res.status;
-      if(opts.search&&((res.status===400&&/search|ground|tool|not (supported|available)|free tier/i.test(msg))||(res.status===429&&/limit:\s*0|ground|search/i.test(msg)))) lastErr.noSearch=true;   // Google Search is not offered on the free tier for newer models
+      if(opts.search&&((res.status===400&&/search|ground|tool|not (supported|available)|free tier/i.test(msg))||res.status===429)) lastErr.noSearch=true;   // Google Search is not offered on the free tier for newer models
       if(res.status===503&&attempt===0){ await sleep(2500); continue; }
       break;
     }
